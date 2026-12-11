@@ -2,12 +2,13 @@ import os
 import sqlite3
 import logging
 import base64
+from io import BytesIO
 import telebot
 import threading
 import time
 
-from telebot import types
-from openai import OpenAI
+from telebot import types, util
+from openai import APIError, OpenAI
 
 # ==========================================
 # LUMO AI — CONFIGURATION
@@ -16,6 +17,13 @@ from openai import OpenAI
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+CHAT_MODEL = os.getenv("OPENAI_MODEL", "gpt-6.1-terra")
+IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-2.6-flare")
+IMAGE_PROMPT_TTL = 10 * 60
+image_requests = {}
+image_requests_lock = threading.Lock()
+# Не занимать обе очереди обработчиков Telegram долгой генерацией.
+image_worker = threading.Lock()
 
 if not BOT_TOKEN:
     raise RuntimeError("Не найден BOT_TOKEN")
@@ -251,6 +259,7 @@ def finish_animation(chat_id, message, stop_event, thread, result):
 @bot.message_handler(commands=["start"])
 def start(message):
 
+    cancel_image_request(message.chat.id, message.from_user.id)
     bot.send_message(
         message.chat.id,
 
@@ -291,7 +300,7 @@ def help_command(message):
         "Отправляй фотографии для анализа.\n\n"
 
         "🎨 Создание изображений\n"
-        "Функция находится в разработке.\n\n"
+        "Нажми «🎨 Создать изображение» и опиши, что нарисовать.\n\n"
 
         "📄 Документы\n"
         "Функция находится в разработке.\n\n"
@@ -314,7 +323,9 @@ def ask_ai(user_id, question):
     history = get_history(user_id)
 
     response = ai.responses.create(
-        model=MODEL,
+        model=CHAT_MODEL,
+        timeout=45,
+        **({"reasoning": {"effort": "low"}} if CHAT_MODEL == "gpt-6.1-terra" else {}),
 
         instructions=SYSTEM_PROMPT,
 
@@ -326,7 +337,7 @@ def ask_ai(user_id, question):
         ]
     )
 
-    answer = response.output_text
+    answer = (response.output_text or "").strip()
 
     if not answer:
         answer = "Не удалось сформировать ответ."
@@ -335,6 +346,104 @@ def ask_ai(user_id, question):
     save_message(user_id, "assistant", answer)
 
     return answer
+
+
+# ==========================================
+# IMAGE GENERATION
+# ==========================================
+
+
+def request_image_prompt(chat_id, user_id):
+    with image_requests_lock:
+        now = time.monotonic()
+        for key, deadline in list(image_requests.items()):
+            if deadline <= now:
+                del image_requests[key]
+        image_requests[chat_id, user_id] = now + IMAGE_PROMPT_TTL
+
+
+def cancel_image_request(chat_id, user_id):
+    with image_requests_lock:
+        return image_requests.pop((chat_id, user_id), None) is not None
+
+
+@bot.message_handler(commands=["cancel"])
+def cancel_image_command(message):
+    if cancel_image_request(message.chat.id, message.from_user.id):
+        bot.send_message(message.chat.id, "✦ Создание изображения отменено.")
+
+
+def log_api_error(action, exc):
+    logging.warning(
+        "%s: %s (status=%s, code=%s, request_id=%s)",
+        action,
+        type(exc).__name__,
+        getattr(exc, "status_code", None),
+        getattr(exc, "code", None),
+        getattr(exc, "request_id", None),
+    )
+
+
+def generate_image(chat_id, prompt):
+    try:
+        status = bot.send_message(chat_id, "✦ LUMO AI создаёт изображение...")
+        try:
+            response = ai.with_options(max_retries=0).images.generate(
+                model=IMAGE_MODEL,
+                prompt=prompt,
+                n=1,
+                size="1024x1024",
+                quality="low",
+                output_format="png",
+                timeout=150,
+            )
+            if not response.data or not response.data[0].b64_json:
+                raise ValueError("Image API returned no image")
+            with BytesIO(base64.b64decode(response.data[0].b64_json, validate=True)) as image:
+                image.name = "lumo.png"
+                bot.send_photo(chat_id, image)
+        except APIError as exc:
+            log_api_error("Image generation", exc)
+            if exc.code in {"content_policy_violation", "moderation_blocked"}:
+                result = "Не удалось создать изображение по этому описанию. Попробуй другое."
+            else:
+                result = "Не удалось создать изображение. Нажми кнопку ещё раз и повтори запрос позже."
+            bot.edit_message_text(result, chat_id, status.message_id)
+        except Exception:
+            logging.exception("Image generation error")
+            bot.edit_message_text(
+                "Не удалось создать изображение. Попробуй ещё раз немного позже.",
+                chat_id,
+                status.message_id,
+            )
+        else:
+            try:
+                bot.delete_message(chat_id, status.message_id)
+            except Exception:
+                logging.warning("Could not remove image progress message")
+    finally:
+        image_worker.release()
+
+
+def handle_image_prompt(chat_id, user_id, text):
+    key = (chat_id, user_id)
+    with image_requests_lock:
+        deadline = image_requests.get(key)
+        if deadline is None:
+            return False
+        if deadline <= time.monotonic():
+            del image_requests[key]
+            return False
+        if not text:
+            return True
+        available = image_worker.acquire(blocking=False)
+        if available:
+            del image_requests[key]
+    if available:
+        generate_image(chat_id, text)
+    else:
+        bot.send_message(chat_id, "✦ LUMO AI уже рисует. Попробуй отправить описание ещё раз чуть позже.")
+    return True
 
 
 # ==========================================
@@ -353,6 +462,7 @@ def text_handler(message):
 
     if text == "💬 Общаться с LUMO":
 
+        cancel_image_request(chat_id, user_id)
         bot.send_message(
             chat_id,
             "✦ LUMO AI готов к работе.\n\n"
@@ -365,6 +475,7 @@ def text_handler(message):
 
     if text == "🖼 Анализ фото":
 
+        cancel_image_request(chat_id, user_id)
         bot.send_message(
             chat_id,
             "✦ Отправь фотографию.\n\n"
@@ -377,14 +488,14 @@ def text_handler(message):
 
     if text == "🎨 Создать изображение":
 
+        request_image_prompt(chat_id, user_id)
         bot.send_message(
             chat_id,
 
             "🎨 СОЗДАНИЕ ИЗОБРАЖЕНИЙ\n"
             "━━━━━━━━━━━━━━━━━━\n\n"
 
-            "Генерация изображений появится "
-            "в одном из следующих обновлений LUMO AI."
+            "Опиши, что нарисовать. Отмена: /cancel."
         )
 
         return
@@ -550,8 +661,11 @@ def text_handler(message):
 
     # COMMANDS
 
-    if text.startswith("/"):
+    if text.startswith("/") or not text:
 
+        return
+
+    if handle_image_prompt(chat_id, user_id, text):
         return
 
     # AI RESPONSE
@@ -562,30 +676,19 @@ def text_handler(message):
     )
 
     try:
-
         answer = ask_ai(user_id, text)
-
-        finish_animation(
-            chat_id,
-            thinking,
-            stop_event,
-            thread,
-            answer
-        )
-
+    except APIError as exc:
+        log_api_error("AI chat", exc)
+        answer = "Не удалось получить ответ.\n\nПопробуй ещё раз немного позже."
     except Exception:
-
         logging.exception("AI chat error")
+        answer = "Не удалось получить ответ.\n\nПопробуй ещё раз немного позже."
 
-        finish_animation(
-            chat_id,
-            thinking,
-            stop_event,
-            thread,
-
-            "Не удалось получить ответ.\n\n"
-            "Попробуй ещё раз немного позже."
-        )
+    # 2 000 символов умещаются даже при подсчёте Telegram в UTF-16.
+    parts = [part for part in util.smart_split(answer, 2000) if part.strip()]
+    finish_animation(chat_id, thinking, stop_event, thread, parts[0])
+    for part in parts[1:]:
+        bot.send_message(chat_id, part)
 
 
 # ==========================================
