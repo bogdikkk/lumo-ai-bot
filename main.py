@@ -837,15 +837,47 @@ def callbacks(call):
 # ==========================================
 
 if __name__ == "__main__":
+    # Проверка запускается вручную только на ветке lumo-deployment-smoke.
+    # Не запускает polling и не посылает сообщений пользователям.
+    import struct
+    from types import SimpleNamespace
+    from unittest.mock import patch
 
-    print("━━━━━━━━━━━━━━━━━━━━━━━━")
-    print("✦ LUMO AI")
-    print("Intelligence without limits.")
-    print("Bot is running...")
-    print("━━━━━━━━━━━━━━━━━━━━━━━━")
+    stage = "telegram_identity"
+    try:
+        profile = bot.get_me()
+        if profile.username.lower() != "lumoai_assistant_bot":
+            raise RuntimeError("Wrong bot username")
+        if bot.get_webhook_info().url:
+            raise RuntimeError("Telegram webhook conflicts with polling")
+        print("OK: Telegram token belongs to @LumoAI_assistant_bot, no webhook", flush=True)
 
-    bot.infinity_polling(
-        skip_pending=True,
-        timeout=30,
-        long_polling_timeout=30
-    )
+        stage = "openai_text"
+        answer = ask_ai(-1, "Сколько будет два плюс два? Ответь только цифрой.")
+        if "4" not in answer:
+            raise RuntimeError("No valid text answer")
+        print("OK: actual text response returned by OpenAI", flush=True)
+
+        stage = "openai_image"
+        def inspect_photo(chat_id, data):
+            prefix = data.read(24)
+            if prefix[:8] != bytes.fromhex("89504e470d0a1a0a") or len(prefix) != 24:
+                raise ValueError("Invalid PNG header")
+            if struct.unpack(">II", prefix[16:24]) != (1024, 1024):
+                raise ValueError("Unexpected PNG size")
+
+        with patch.object(bot, "send_message", return_value=SimpleNamespace(message_id=7)), \
+             patch.object(bot, "edit_message_text") as report_error, \
+             patch.object(bot, "send_photo", side_effect=inspect_photo) as photo, \
+             patch.object(bot, "delete_message") as cleared:
+            request_image_prompt(-1, -1)
+            if not handle_image_prompt(-1, -1, "One red ball on white paper, simple drawing."):
+                raise RuntimeError("Image request was not handled")
+            photo.assert_called_once()
+            report_error.assert_not_called()
+            cleared.assert_called_once()
+        print("OK: actual OpenAI PNG accepted by the image handler", flush=True)
+    except Exception as exc:
+        print(f"FAIL: {stage}; {type(exc).__name__}; HTTP {getattr(exc, 'status_code', None)}; "
+              f"code={getattr(exc, 'code', None)}", flush=True)
+        raise SystemExit(1) from None
